@@ -1,0 +1,144 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Local WebRTC Room</title>
+  <style>
+    body{font-family:system-ui; display:flex; flex-direction:column; gap:8px; padding:12px}
+    video{width:320px; height:240px; background:#000; border:1px solid #ccc}
+    .videos{display:flex; gap:8px; flex-wrap:wrap}
+  </style>
+</head>
+<body>
+  <h2>Local WebRTC Room</h2>
+  Room: <input id="room" value="testroom" />
+  Your ID: <input id="clientId" value="" />
+  <button id="start">Start / Join</button>
+  <div class="videos">
+    <div>
+      <h4>Local</h4>
+      <video id="localVideo" autoplay playsinline muted></video>
+    </div>
+    <div id="remotes"></div>
+  </div>
+
+<script>
+const pcConfig = { iceServers: [{urls: "stun:stun.l.google.com:19302"}] };
+
+let localStream;
+let ws;
+const pcs = {}; // peerId -> RTCPeerConnection
+const remoteContainers = {}; // peerId -> DOM element
+
+document.getElementById('clientId').value = Math.random().toString(36).substr(2, 9);
+
+document.getElementById('start').onclick = async () => {
+  const room = document.getElementById('room').value;
+  const clientId = document.getElementById('clientId').value;
+  await startLocalMedia();
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({type: 'join', room, client_id: clientId}));
+  };
+  ws.onmessage = async (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.type === 'peers') {
+      // already present peers -> create offers to them
+      for (const peerId of data.peers) {
+        await createOffer(peerId, room, clientId);
+      }
+    } else if (data.type === 'new-peer') {
+      // someone new joined: wait for them to offer (or optionally send offer)
+      // we will respond when we get an offer
+      console.log('new peer joined', data.client_id);
+    } else if (data.type === 'offer') {
+      await handleOffer(data, room, clientId);
+    } else if (data.type === 'answer') {
+      const pc = pcs[data.from];
+      if (pc) {
+        await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      }
+    } else if (data.type === 'ice') {
+      const pc = pcs[data.from];
+      if (pc) {
+        try { await pc.addIceCandidate(data.candidate); } catch(e){ console.warn(e) }
+      }
+    } else if (data.type === 'peer-left') {
+      const id = data.client_id;
+      cleanupPeer(id);
+    }
+  };
+};
+
+async function startLocalMedia() {
+  if (localStream) return;
+  localStream = await navigator.mediaDevices.getUserMedia({video:true, audio:true});
+  const v = document.getElementById('localVideo');
+  v.srcObject = localStream;
+}
+
+function makeRemoteContainer(peerId) {
+  if (remoteContainers[peerId]) return remoteContainers[peerId];
+  const div = document.createElement('div');
+  div.innerHTML = `<h4>${peerId}</h4><video id="v_${peerId}" autoplay playsinline></video>`;
+  document.getElementById('remotes').appendChild(div);
+  remoteContainers[peerId] = div;
+  return div;
+}
+
+function cleanupPeer(peerId) {
+  if (pcs[peerId]) {
+    pcs[peerId].close();
+    delete pcs[peerId];
+  }
+  const c = remoteContainers[peerId];
+  if (c) c.remove();
+  delete remoteContainers[peerId];
+}
+
+async function createOffer(peerId, room, clientId) {
+  const pc = new RTCPeerConnection(pcConfig);
+  pcs[peerId] = pc;
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+  const el = makeRemoteContainer(peerId);
+  pc.ontrack = (evt) => {
+    const video = document.getElementById('v_' + peerId);
+    if (video) video.srcObject = evt.streams[0];
+  };
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      ws.send(JSON.stringify({type:'ice', room, from:clientId, target:peerId, candidate:e.candidate}));
+    }
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  ws.send(JSON.stringify({type:'offer', room, from:clientId, target:peerId, sdp:pc.localDescription}));
+}
+
+async function handleOffer(data, room, clientId) {
+  const from = data.from;
+  const pc = new RTCPeerConnection(pcConfig);
+  pcs[from] = pc;
+  localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+  makeRemoteContainer(from);
+  pc.ontrack = (evt) => {
+    const video = document.getElementById('v_' + from);
+    if (video) video.srcObject = evt.streams[0];
+  };
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      ws.send(JSON.stringify({type:'ice', room, from:clientId, target:from, candidate:e.candidate}));
+    }
+  };
+
+  await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  ws.send(JSON.stringify({type:'answer', room, from:clientId, target:from, sdp:pc.localDescription}));
+}
+</script>
+</body>
+</html>
